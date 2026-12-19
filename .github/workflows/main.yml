@@ -1,5 +1,10 @@
 # iTradingAI/casdoor: synchronize with casdoor/casdoor master.
 # Uses GitHub's normal fork merge API. Never force-pushes.
+#
+# Token: SYNC_PAT repo secret - a fine-grained PAT with Contents + Workflows
+# read/write on this repository only. The default GITHUB_TOKEN can never carry
+# the workflows permission, so any upstream change touching .github/workflows/*
+# made it fail with HTTP 422 (see Multica issue MAX-665, 2026-12-19).
 name: Sync Casdoor upstream
 
 on:
@@ -8,8 +13,7 @@ on:
     - cron: '23 */6 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: casdoor-upstream-sync
@@ -23,10 +27,14 @@ jobs:
     steps:
       - name: Safely merge upstream master into fork master
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::SYNC_PAT secret is not set on ${GITHUB_REPOSITORY}. Add a fine-grained PAT (Contents + Workflows read/write, this repo only) or the sync cannot update workflow files."
+            exit 1
+          fi
           # GitHub returns HTTP 409 on conflicts; do not overwrite fork changes.
           gh api --method POST \
             -H "Accept: application/vnd.github+json" \
