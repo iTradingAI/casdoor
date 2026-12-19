@@ -180,7 +180,7 @@ func fastAutoSignin(ctx *context.Context) (string, error) {
 		return "", nil
 	}
 
-	code, err := object.GetOAuthCode(userId, clientId, "", "autoSignin", responseType, redirectUri, scope, state, nonce, codeChallenge, resource, ctx.Input.CruSession.SessionID(stdcontext.Background()), authTime, ctx.Request.Host, getAcceptLanguage(ctx))
+	code, err := object.GetOAuthCode(userId, clientId, "", "autoSignin", responseType, redirectUri, scope, state, nonce, codeChallenge, resource, ctx.Input.CruSession.SessionID(stdcontext.Background()), authTime, getSessionAuthMethods(ctx), ctx.Request.Host, getAcceptLanguage(ctx))
 	if err != nil {
 		return "", err
 	} else if code.Message != "" {
@@ -202,6 +202,14 @@ func fastAutoSignin(ctx *context.Context) (string, error) {
 
 func isFastAutoSigninAllowed(ctx *context.Context, user *object.User, application *object.Application) (bool, error) {
 	if user.NeedUpdatePassword {
+		return false, nil
+	}
+
+	// the sign-in page asks for the contact that the provider of this session's sign-in requires
+	if pendingUserId, _ := ctx.Input.Session(object.SessionContactPending).(string); pendingUserId == user.GetId() {
+		return false, nil
+	}
+	if application.GetRequiredContact(object.GetSessionSigninProvider(ctx.Input.Session(object.SessionSigninProvider), user.GetId()), user) != "" {
 		return false, nil
 	}
 

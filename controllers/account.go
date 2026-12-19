@@ -190,6 +190,7 @@ func (c *ApiController) Signup() {
 	}
 
 	var checkPhone string
+	userPhoneVerified := false
 	if application.IsSignupFieldVisible("Phone") && application.GetSignupFieldRule("Phone") != "No verification" && authForm.Phone != "" {
 		checkPhone, _ = util.GetE164Number(authForm.Phone, authForm.CountryCode)
 
@@ -198,6 +199,8 @@ func (c *ApiController) Signup() {
 			c.ResponseError(err.Error())
 			return
 		}
+
+		userPhoneVerified = true
 	}
 
 	id, err := object.GenerateIdForNewUser(application)
@@ -262,6 +265,7 @@ func (c *ApiController) Signup() {
 		Invitation:        invitationName,
 		InvitationCode:    authForm.InvitationCode,
 		EmailVerified:     userEmailVerified,
+		PhoneVerified:     userPhoneVerified,
 		RegisterType:      "Application Signup",
 		RegisterSource:    fmt.Sprintf("%s/%s", authForm.Organization, application.Name),
 	}
@@ -412,7 +416,7 @@ func (c *ApiController) Signup() {
 			return
 		}
 
-		code, err := object.GetOAuthCode(userId, clientId, "", "password", responseType, redirectUri, scope, state, nonce, codeChallenge, "", c.Ctx.Input.CruSession.SessionID(context.Background()), time.Now().Unix(), c.Ctx.Request.Host, c.GetAcceptLanguage())
+		code, err := object.GetOAuthCode(userId, clientId, "", "password", responseType, redirectUri, scope, state, nonce, codeChallenge, "", c.Ctx.Input.CruSession.SessionID(context.Background()), time.Now().Unix(), nil, c.Ctx.Request.Host, c.GetAcceptLanguage())
 		if err != nil {
 			c.ResponseError(err.Error(), nil)
 			return

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/casdoor/casdoor/edition"
+	"github.com/casdoor/casdoor/i18n"
 	"github.com/casdoor/casdoor/idp"
 	"github.com/casdoor/casdoor/util"
 	"github.com/golang-jwt/jwt/v5"
@@ -237,11 +238,13 @@ func GetAuthorizationCodeToken(application *Application, clientSecret string, co
 		}, nil
 	}
 
+	// a reused or expired code mostly comes from the callback page being reloaded or opened twice, the client app often
+	// shows this description to the user, so it says what to do instead of naming the token (2026-12-14)
 	if token.CodeIsUsed {
 		// anti replay attacks
 		return nil, &TokenError{
 			Error:            InvalidGrant,
-			ErrorDescription: fmt.Sprintf("authorization code has been used for token: [%s]", token.GetId()),
+			ErrorDescription: i18n.Translate(lang, "token:The sign-in has expired or was already used, please sign in again"),
 		}, nil
 	}
 
@@ -294,7 +297,7 @@ func GetAuthorizationCodeToken(application *Application, clientSecret string, co
 		// code must be used within 5 minutes
 		return nil, &TokenError{
 			Error:            InvalidGrant,
-			ErrorDescription: fmt.Sprintf("authorization code has expired, nowUnix: [%s], token.CodeExpireIn: [%s]", time.Unix(nowUnix, 0).Format(time.RFC3339), time.Unix(token.CodeExpireIn, 0).Format(time.RFC3339)),
+			ErrorDescription: i18n.Translate(lang, "token:The sign-in has expired or was already used, please sign in again"),
 		}, nil
 	}
 
@@ -305,7 +308,7 @@ func GetAuthorizationCodeToken(application *Application, clientSecret string, co
 	if !claimed {
 		return nil, &TokenError{
 			Error:            InvalidGrant,
-			ErrorDescription: fmt.Sprintf("authorization code has been used for token: [%s]", token.GetId()),
+			ErrorDescription: i18n.Translate(lang, "token:The sign-in has expired or was already used, please sign in again"),
 		}, nil
 	}
 
@@ -629,19 +632,19 @@ func GetJwtBearerToken(application *Application, assertion string, scope string,
 
 // GetTokenByUser mints a token for the given user (Implicit flow helper).
 func GetTokenByUser(application *Application, user *User, scope string, nonce string, sessionId string, host string) (*Token, error) {
-	return GetTokenByUserWithAuth(application, user, scope, nonce, sessionId, host, 0, false, "")
+	return GetTokenByUserWithAuth(application, user, scope, nonce, sessionId, host, 0, nil, false, "")
 }
 
 // GetTokenByUserWithAuth mints the tokens an implicit flow returns from the authorization endpoint:
-// authTime is when the user entered credentials, withAtHash is set when the access token is
+// authTime is when the user entered credentials, amr the RFC 8176 methods they used, withAtHash is set when the access token is
 // returned together with the ID token, resource is the RFC 8707 resource indicator to bind the token to
-func GetTokenByUserWithAuth(application *Application, user *User, scope string, nonce string, sessionId string, host string, authTime int64, withAtHash bool, resource string) (*Token, error) {
+func GetTokenByUserWithAuth(application *Application, user *User, scope string, nonce string, sessionId string, host string, authTime int64, amr []string, withAtHash bool, resource string) (*Token, error) {
 	err := ExtendUserWithRolesAndPermissions(user)
 	if err != nil {
 		return nil, err
 	}
 
-	options := jwtTokenOptions{AuthTime: authTime, WithAtHash: withAtHash, SessionId: sessionId}
+	options := jwtTokenOptions{AuthTime: authTime, Amr: amr, WithAtHash: withAtHash, SessionId: sessionId}
 	accessToken, refreshToken, idToken, tokenName, err := generateJwtTokenWithOptions(application, user, "", "", nonce, scope, resource, host, options)
 	if err != nil {
 		return nil, err

@@ -18,8 +18,6 @@ import {CertLoginPanel, CertLoginParams} from "@/ee/components/auth/CertLoginPan
 import {TrustedDeviceSignin} from "@/components/auth/TrustedDeviceSignin";
 import {enableDeviceAgent} from "@/lib/device-agent";
 import {GoogleOneTap} from "@/components/auth/GoogleOneTap";
-import {FaceRecognitionCommonModal} from "@/components/common/FaceRecognitionCommonModal";
-import {FaceRecognitionModal} from "@/components/common/FaceRecognitionModal";
 import {ProviderButtons, getVisibleProviders} from "@/components/auth/ProviderButtons";
 import {WeChatLoginPanel} from "@/components/auth/WeChatLoginPanel";
 import {QrCornerSwitch, WeChatQrConnectPanel} from "@/components/auth/WeChatQrConnectPanel";
@@ -44,6 +42,9 @@ import * as AuthBackend from "@/backend/AuthBackend";
 import * as UserBackend from "@/backend/UserBackend";
 import * as OrganizationBackend from "@/backend/OrganizationBackend";
 import * as Setting from "@/lib/setting";
+
+const FaceRecognitionCommonModal = React.lazy(() => import("@/components/common/FaceRecognitionCommonModal").then((m) => ({default: m.FaceRecognitionCommonModal})));
+const FaceRecognitionModal = React.lazy(() => import("@/components/common/FaceRecognitionModal").then((m) => ({default: m.FaceRecognitionModal})));
 
 type LoginType = "login" | "code" | "cas" | "saml" | "device";
 type LoginMethod = "password" | "verificationCode" | "verificationCodeEmail" | "verificationCodePhone" | "ldap" | "webAuthn" | "wechat" | "faceId" | "magicLink" | "device" | "certificate";
@@ -289,10 +290,10 @@ function ForgetLink({application, label}: {application: any; label?: string}) {
   const text = label || i18next.t("login:Forgot password?");
 
   if (url?.startsWith("/")) {
-    return <Link to={url} onClick={Setting.storeSigninUrl} className={className}>{text}</Link>;
+    return <Link to={url} onClick={() => Setting.storeSigninUrl(application)} className={className}>{text}</Link>;
   }
   if (url?.startsWith("http")) {
-    return <a href={url} onClick={Setting.storeSigninUrl} className={className}>{text}</a>;
+    return <a href={url} onClick={() => Setting.storeSigninUrl(application)} className={className}>{text}</a>;
   }
   return null;
 }
@@ -326,7 +327,8 @@ export default function LoginPage({type = "login", application: applicationProp,
   const [code, setCode] = React.useState("");
   // the verification-code method asks for the address first, and for the code only once it has been sent there
   const [codeSentTo, setCodeSentTo] = React.useState("");
-  const [signinErrors, setSigninErrors] = React.useState<Record<string, string>>({});
+  // which fields failed the last submit; the message is rebuilt on render so it follows a language switch
+  const [signinErrors, setSigninErrors] = React.useState<Record<string, boolean>>({});
   const [autoSignin, setAutoSignin] = React.useState(true);
   const [loading, setLoading] = React.useState(false);
   const [mfa, setMfa] = React.useState<{props: any; values: any; authParams: any} | null>(null);
@@ -614,6 +616,7 @@ export default function LoginPage({type = "login", application: applicationProp,
 
   const interactiveResultHandlers = new Map<string, (res: any, values: any, authParams: any) => void>([
     [Setting.RequiredUpdatePassword, () => Setting.goToUpdatePassword(application?.name)],
+    [Setting.RequiredContact, (res: any) => Setting.goToContactPrompt(application?.name, res.data2)],
     [RequiredMfa, () => {
       // The reloaded account would trigger the auto sign-in, whose RequiredMfa can
       // arrive after the wizard has opened and park the wizard itself as the target.
@@ -758,11 +761,13 @@ export default function LoginPage({type = "login", application: applicationProp,
     return found;
   };
 
-  const fieldError = (field: string) =>
-    signinErrors[field] ? <p className="text-xs text-destructive">{signinErrors[field]}</p> : null;
+  const fieldError = (field: string) => {
+    const message = signinErrors[field] ? validateSignin()[field] : "";
+    return message ? <p className="text-xs text-destructive">{message}</p> : null;
+  };
 
   const clearError = (field: string) =>
-    setSigninErrors((prev) => (prev[field] ? {...prev, [field]: ""} : prev));
+    setSigninErrors((prev) => (prev[field] ? {...prev, [field]: false} : prev));
 
   /** the organization is encoded in the client id or the path, so keep the query string */
   const switchLoginOrganization = (name: string) => {
@@ -919,7 +924,7 @@ export default function LoginPage({type = "login", application: applicationProp,
     if (!signupUrl?.startsWith("/")) {
       return;
     }
-    Setting.storeSigninUrl();
+    Setting.storeSigninUrl(application);
     navigate(signupUrl, {state: {verifiedAddress: {...address, code}}});
   };
 
@@ -979,7 +984,7 @@ export default function LoginPage({type = "login", application: applicationProp,
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
     const found = validateSignin();
-    setSigninErrors(found);
+    setSigninErrors(Object.fromEntries(Object.keys(found).map((field) => [field, true])));
     const firstError = Object.values(found)[0];
     if (firstError) {
       Setting.showMessage("error", firstError);
@@ -1791,9 +1796,9 @@ export default function LoginPage({type = "login", application: applicationProp,
         <p key={key} className="login-signup-link pt-1 text-center text-sm text-muted-foreground">
           {item.label ? null : <span className="mr-1">{i18next.t("login:No account?")}</span>}
           {signupUrl.startsWith("/") ? (
-            <Link to={signupUrl} onClick={Setting.storeSigninUrl} className={signupClass}>{signupText}</Link>
+            <Link to={signupUrl} onClick={() => Setting.storeSigninUrl(application)} className={signupClass}>{signupText}</Link>
           ) : (
-            <a href={signupUrl} onClick={Setting.storeSigninUrl} className={signupClass}>{signupText}</a>
+            <a href={signupUrl} onClick={() => Setting.storeSigninUrl(application)} className={signupClass}>{signupText}</a>
           )}
         </p>
       );
@@ -1926,31 +1931,33 @@ export default function LoginPage({type = "login", application: applicationProp,
         {preview === "auto" || preview === "theme" ? null : <GoogleOneTap application={application} />}
 
         {faceValues !== null ? (
-          hasFaceIdProvider ? (
-            <FaceRecognitionCommonModal
-              visible={true}
-              onOk={(faceIdImage) => {
-                doLogin({...faceValues, faceIdImage});
-                setFaceValues(null);
-              }}
-              onCancel={() => {
-                setFaceValues(null);
-                setLoading(false);
-              }}
-            />
-          ) : (
-            <FaceRecognitionModal
-              visible={true}
-              onOk={(faceId) => {
-                doLogin({...faceValues, faceId});
-                setFaceValues(null);
-              }}
-              onCancel={() => {
-                setFaceValues(null);
-                setLoading(false);
-              }}
-            />
-          )
+          <React.Suspense fallback={null}>
+            {hasFaceIdProvider ? (
+              <FaceRecognitionCommonModal
+                visible={true}
+                onOk={(faceIdImage) => {
+                  doLogin({...faceValues, faceIdImage});
+                  setFaceValues(null);
+                }}
+                onCancel={() => {
+                  setFaceValues(null);
+                  setLoading(false);
+                }}
+              />
+            ) : (
+              <FaceRecognitionModal
+                visible={true}
+                onOk={(faceId) => {
+                  doLogin({...faceValues, faceId});
+                  setFaceValues(null);
+                }}
+                onCancel={() => {
+                  setFaceValues(null);
+                  setLoading(false);
+                }}
+              />
+            )}
+          </React.Suspense>
         ) : null}
 
         {captchaProvider && !Setting.isInlineCaptchaEnabled(application) ? (

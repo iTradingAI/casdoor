@@ -16,7 +16,10 @@ package object
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
+	"github.com/casdoor/casdoor/util"
 	"github.com/xorm-io/core"
 )
 
@@ -65,6 +68,7 @@ func (syncer *Syncer) syncUsers() error {
 
 		if _, ok := myUsers[primary]; !ok {
 			newUser := syncer.createUserFromOriginalUser(oUser, affiliationMap)
+			newUser.Hash = syncer.calculateHash(oUser)
 			fmt.Printf("New user: %v\n", newUser)
 			newUsers = append(newUsers, newUser)
 		} else {
@@ -125,7 +129,7 @@ func (syncer *Syncer) syncUsers() error {
 	}
 
 	if len(newUsers) != 0 {
-		_, err = AddUsersInBatch(newUsers)
+		_, err = addUsersInBatch(newUsers, true)
 		if err != nil {
 			return err
 		}
@@ -133,6 +137,13 @@ func (syncer *Syncer) syncUsers() error {
 		// Trigger webhooks for syncer user additions
 		for _, newUser := range newUsers {
 			TriggerWebhookForUser("new-user-syncer", newUser)
+		}
+	}
+
+	if syncer.syncsUserGroups() {
+		err = syncer.syncUserGroups(users, oUsers, key)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -189,4 +200,74 @@ func (syncer *Syncer) forbidRemovedUsers(users []*User, myOUsers map[string]*Use
 	}
 
 	return nil
+}
+
+// syncsUserGroups reports whether the syncer reads the group membership of the users from the upstream directory
+func (syncer *Syncer) syncsUserGroups() bool {
+	return syncer.Type == "Google Workspace"
+}
+
+// syncUserGroups puts the existing users into the groups they have upstream, keeping the groups the upstream directory does not have
+func (syncer *Syncer) syncUserGroups(users []*User, oUsers []*OriginalUser, key string) error {
+	oGroups, err := syncer.getOriginalGroups()
+	if err != nil {
+		return err
+	}
+
+	// Users synced before also hold bare group names
+	upstreamGroups := map[string]bool{}
+	for _, oGroup := range oGroups {
+		upstreamGroups[oGroup.Name] = true
+		upstreamGroups[util.GetId(syncer.Organization, oGroup.Name)] = true
+	}
+
+	myUsers := map[string]*User{}
+	for _, user := range users {
+		myUsers[syncer.getUserValue(user, key)] = user
+	}
+
+	for _, oUser := range oUsers {
+		user, ok := myUsers[syncer.getUserValue(oUser, key)]
+		if !ok {
+			continue
+		}
+
+		groups := []string{}
+		for _, group := range user.Groups {
+			if !upstreamGroups[group] && !util.InSlice(groups, group) {
+				groups = append(groups, group)
+			}
+		}
+		for _, group := range oUser.Groups {
+			if !util.InSlice(groups, group) {
+				groups = append(groups, group)
+			}
+		}
+
+		if isSameGroupSet(user.Groups, groups) {
+			continue
+		}
+
+		fmt.Printf("Update groups of user: %s, %v -> %v\n", user.GetId(), user.Groups, groups)
+		user.Groups = groups
+		_, err = ormer.Engine.ID(core.PK{user.Owner, user.Name}).Cols("groups").Update(user)
+		if err != nil {
+			return err
+		}
+
+		_, err = userEnforcer.UpdateGroupsForUser(user.GetId(), user.Groups)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func isSameGroupSet(a []string, b []string) bool {
+	a = append([]string{}, a...)
+	b = append([]string{}, b...)
+	sort.Strings(a)
+	sort.Strings(b)
+	return strings.Join(a, "\n") == strings.Join(b, "\n")
 }

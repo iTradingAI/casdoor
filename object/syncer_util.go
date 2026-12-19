@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/casdoor/casdoor/util"
@@ -291,32 +293,59 @@ func (syncer *Syncer) setUserByKeyValue(user *User, key string, value string) {
 		_ = unmarshalJSON(value, &user.MfaAccounts)
 	case "MfaItems":
 		_ = unmarshalJSON(value, &user.MfaItems)
+	case "Addresses":
+		_ = unmarshalJSON(value, &user.Addresses)
+	case "Groups":
+		user.Groups = []string{}
+		for _, group := range strings.Split(value, ",") {
+			if group = strings.TrimSpace(group); group != "" {
+				user.Groups = append(user.Groups, group)
+			}
+		}
 	}
 }
 
+var (
+	userJsonFieldIndexes     map[string]int
+	userJsonFieldIndexesOnce sync.Once
+)
+
+func getUserJsonFieldIndex(name string) (int, bool) {
+	userJsonFieldIndexesOnce.Do(func() {
+		userJsonFieldIndexes = map[string]int{}
+		userType := reflect.TypeOf(User{})
+		for i := 0; i < userType.NumField(); i++ {
+			field := userType.Field(i)
+			tag := field.Tag.Get("json")
+			if tag == "-" || !field.IsExported() {
+				continue
+			}
+
+			jsonName := strings.Split(tag, ",")[0]
+			if jsonName == "" {
+				jsonName = field.Name
+			}
+			userJsonFieldIndexes[jsonName] = i
+		}
+	})
+
+	index, ok := userJsonFieldIndexes[name]
+	return index, ok
+}
+
 func (syncer *Syncer) getUserValue(user *User, key string) string {
-	jsonData, _ := json.Marshal(user)
-	var mapData map[string]interface{}
-	if err := json.Unmarshal(jsonData, &mapData); err != nil {
-		fmt.Println("conversion failed:", err)
+	index, ok := getUserJsonFieldIndex(util.SnakeToCamel(key))
+	if !ok {
 		return user.Id
 	}
-	value := mapData[util.SnakeToCamel(key)]
 
-	if str, ok := value.(string); ok {
-		return str
-	} else {
-		if value != nil {
-			valType := reflect.TypeOf(value)
-
-			typeName := valType.Name()
-			switch typeName {
-			case "bool":
-				return strconv.FormatBool(value.(bool))
-			case "int":
-				return strconv.Itoa(value.(int))
-			}
-		}
+	value := reflect.ValueOf(user).Elem().Field(index)
+	switch value.Kind() {
+	case reflect.String:
+		return value.String()
+	case reflect.Bool:
+		return strconv.FormatBool(value.Bool())
+	default:
 		return user.Id
 	}
 }
@@ -460,6 +489,12 @@ func (syncer *Syncer) GetMapFromOriginalUser(user *OriginalUser) map[string]stri
 	m["ManagedAccounts"] = marshalToJSONString(user.ManagedAccounts)
 	m["MfaAccounts"] = marshalToJSONString(user.MfaAccounts)
 	m["MfaItems"] = marshalToJSONString(user.MfaItems)
+	m["Addresses"] = marshalToJSONString(user.Addresses)
+
+	// Sorted so that only a change of the membership changes the hash
+	groups := append([]string{}, user.Groups...)
+	sort.Strings(groups)
+	m["Groups"] = strings.Join(groups, ",")
 
 	m2 := map[string]string{}
 	for _, tableColumn := range syncer.TableColumns {

@@ -49,6 +49,9 @@ const UserEnforcerId = "built-in/user-enforcer-built-in"
 
 const RequiredUpdatePassword = "RequiredUpdatePassword"
 
+// RequiredContact asks the user to verify the phone or email that the provider of the sign-in requires
+const RequiredContact = "RequiredContact"
+
 var userEnforcer *UserGroupEnforcer
 
 func InitUserManager() {
@@ -82,6 +85,9 @@ type User struct {
 	Email                string     `xorm:"varchar(100) index" json:"email"`
 	EmailVerified        bool       `json:"emailVerified"`
 	Phone                string     `xorm:"varchar(100) index" json:"phone"`
+	PhoneVerified        bool       `json:"phoneVerified"`
+	LegacyEmail          string     `xorm:"varchar(100)" json:"-"`
+	LegacyPhone          string     `xorm:"varchar(100)" json:"-"`
 	CountryCode          string     `xorm:"varchar(6)" json:"countryCode"`
 	Region               string     `xorm:"varchar(100)" json:"region"`
 	Location             string     `xorm:"varchar(100)" json:"location"`
@@ -953,7 +959,7 @@ func GetDefaultUserUpdateColumns(isAdmin bool) []string {
 	columns := append([]string{}, userSelfColumns...)
 	if isAdmin {
 		columns = append(columns, "name", "id", "email", "phone", "country_code", "type", "balance", "balance_credit", "balance_currency", "mfa_items", "register_type", "register_source",
-			"is_admin", "is_forbidden", "is_deleted", "uid_number", "email_verified", "is_verified")
+			"is_admin", "is_forbidden", "is_deleted", "uid_number", "email_verified", "phone_verified", "is_verified")
 		columns = append(columns, userProviderColumns...)
 	}
 	return columns
@@ -1063,6 +1069,7 @@ func UpdateUser(id string, user *User, columns []string, isAdmin bool) (bool, er
 
 	if affected != 0 {
 		triggerUserForbiddenWebhook(oldUser, user, columns)
+		triggerUserDeletedWebhook(oldUser, user, columns)
 		if isProvisionedUserUpdate(columns) {
 			provisionUser(oldUser)
 		}
@@ -1154,6 +1161,7 @@ func UpdateUserForAllFields(id string, user *User) (bool, error) {
 
 	if affected != 0 {
 		triggerUserForbiddenWebhook(oldUser, user, nil)
+		triggerUserDeletedWebhook(oldUser, user, nil)
 		provisionUser(oldUser)
 	}
 
@@ -1294,8 +1302,21 @@ func AddUser(user *User, lang string) (bool, error) {
 }
 
 func AddUsers(users []*User) (bool, error) {
+	return addUsers(users, false)
+}
+
+func addUsers(users []*User, keepHash bool) (bool, error) {
 	if len(users) == 0 {
 		return false, fmt.Errorf("no users are provided")
+	}
+
+	var dbSyncerMap map[string]*Syncer
+	if !keepHash {
+		var err error
+		dbSyncerMap, err = getDbSyncerMap()
+		if err != nil {
+			return false, err
+		}
 	}
 
 	isUsernameLowered := conf.GetConfigBool("isUsernameLowered")
@@ -1313,13 +1334,16 @@ func AddUsers(users []*User) (bool, error) {
 			user.UpdatedTime = user.CreatedTime
 		}
 
-		err := user.UpdateUserHash()
-		if err != nil {
-			return false, err
+		if !keepHash {
+			user.Hash = ""
+			if syncer := dbSyncerMap[user.Owner]; syncer != nil {
+				user.Hash = syncer.calculateHash(user)
+			}
 		}
 
 		user.PreHash = user.Hash
 
+		var err error
 		user.PermanentAvatar, err = getPermanentAvatarUrl(user.Owner, user.Name, user.Avatar, true)
 		if err != nil {
 			return false, err
@@ -1349,6 +1373,10 @@ func AddUsers(users []*User) (bool, error) {
 }
 
 func AddUsersInBatch(users []*User) (bool, error) {
+	return addUsersInBatch(users, false)
+}
+
+func addUsersInBatch(users []*User, keepHash bool) (bool, error) {
 	if len(users) == 0 {
 		return false, fmt.Errorf("no users are provided")
 	}
@@ -1365,7 +1393,7 @@ func AddUsersInBatch(users []*User) (bool, error) {
 
 		tmp := users[start:end]
 		fmt.Printf("The syncer adds users: [%d - %d]\n", start, end)
-		if ok, err := AddUsers(tmp); err != nil {
+		if ok, err := addUsers(tmp, keepHash); err != nil {
 			return false, err
 		} else if ok {
 			affected = true
@@ -1423,6 +1451,23 @@ func triggerUserForbiddenWebhook(oldUser *User, user *User, columns []string) {
 		TriggerWebhookForUser("forbid-user", user)
 	} else {
 		TriggerWebhookForUser("unforbid-user", user)
+	}
+}
+
+// triggerUserDeletedWebhook sends "soft-delete-user" or "restore-user" once a soft deletion or its
+// undoing is saved, "purge-user" is sent by DeleteUser() when the user is removed for good
+func triggerUserDeletedWebhook(oldUser *User, user *User, columns []string) {
+	if columns != nil && !util.InSlice(columns, "is_deleted") {
+		return
+	}
+	if oldUser.IsDeleted == user.IsDeleted {
+		return
+	}
+
+	if user.IsDeleted {
+		TriggerWebhookForUser("soft-delete-user", user)
+	} else {
+		TriggerWebhookForUser("restore-user", user)
 	}
 }
 
@@ -1487,7 +1532,24 @@ func DeleteUser(user *User) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	SendSsfEvent(user.Owner, SsfEventAccountPurged, user, "", nil)
+
+	oldUser, err := getUser(user.Owner, user.Name)
+	if err != nil {
+		return false, err
+	}
+
+	organization, err := GetOrganizationByUser(user)
+	if err != nil {
+		return false, err
+	}
+
+	// A soft-deleted user can be restored, so its groups, linked accounts and password history are
+	// kept until it is deleted for good; deleting a user that is already soft-deleted removes it
+	if organization != nil && organization.EnableSoftDeletion && oldUser != nil && !oldUser.IsDeleted {
+		user.IsDeleted = true
+		user.DeletedTime = util.GetCurrentTime()
+		return UpdateUser(user.GetId(), user, []string{"is_deleted", "deleted_time"}, false)
+	}
 
 	_, err = userEnforcer.DeleteGroupsForUser(user.GetId())
 	if err != nil {
@@ -1504,27 +1566,14 @@ func DeleteUser(user *User) (bool, error) {
 		return false, err
 	}
 
-	organization, err := GetOrganizationByUser(user)
-	if err != nil {
-		return false, err
-	}
-	if organization != nil && organization.EnableSoftDeletion {
-		oldUser, err := getUser(user.Owner, user.Name)
-		if err != nil {
-			return false, err
-		}
-
-		// Deleting a user that is already soft-deleted removes it permanently
-		if oldUser != nil && !oldUser.IsDeleted {
-			user.IsDeleted = true
-			user.DeletedTime = util.GetCurrentTime()
-			return UpdateUser(user.GetId(), user, []string{"is_deleted", "deleted_time"}, false)
-		}
-	}
-
 	affected, err := deleteUser(user)
 	if err == nil && affected {
 		provisionUser(user)
+		if oldUser != nil {
+			user = oldUser
+		}
+		SendSsfEvent(user.Owner, SsfEventAccountPurged, user, "", nil)
+		TriggerWebhookForUser("purge-user", user)
 	}
 	return affected, err
 }

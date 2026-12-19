@@ -124,9 +124,14 @@ func getClientOrganization(client *object.RadiusClient, organization string) (st
 }
 
 func StartRadiusServer() {
+	address := conf.GetListenAddress("radiusServerPort")
+	if address == "" {
+		return
+	}
+
 	secret := conf.GetConfigString("radiusSecret")
 	server := radius.PacketServer{
-		Addr:         "0.0.0.0:" + conf.GetConfigString("radiusServerPort"),
+		Addr:         address,
 		Handler:      radius.HandlerFunc(handlerRadius),
 		SecretSource: &radiusSecretSource{globalSecret: []byte(secret)},
 	}
@@ -239,7 +244,7 @@ func handleAccessRequest(w radius.ResponseWriter, r *radius.Request) {
 		return
 	}
 
-	w.Write(r.Response(radius.CodeAccessAccept))
+	w.Write(getAccessAccept(r, user))
 }
 
 func handleOtpResponse(w radius.ResponseWriter, r *radius.Request, organization string, username string, state string, passcode string) {
@@ -265,7 +270,39 @@ func handleOtpResponse(w radius.ResponseWriter, r *radius.Request, organization 
 		return
 	}
 
-	w.Write(r.Response(radius.CodeAccessAccept))
+	w.Write(getAccessAccept(r, user))
+}
+
+// getAccessAccept adds the reply attributes of the user's groups, e.g. Juniper-Local-User-Name, to the Access-Accept.
+func getAccessAccept(r *radius.Request, user *object.User) *radius.Packet {
+	response := r.Response(radius.CodeAccessAccept)
+
+	attributes, err := object.GetUserRadiusReplyAttributes(user)
+	if err != nil {
+		log.Printf("getAccessAccept() failed to get reply attributes, err = %v", err)
+		return r.Response(radius.CodeAccessReject)
+	}
+
+	for _, attribute := range attributes {
+		value, err := attribute.Encode()
+		if err != nil {
+			log.Printf("getAccessAccept() skipped reply attribute %d/%d, err = %v", attribute.VendorId, attribute.Type, err)
+			continue
+		}
+
+		if attribute.VendorId == 0 {
+			response.Add(radius.Type(attribute.Type), value)
+			continue
+		}
+
+		vsa, err := radius.NewVendorSpecific(attribute.VendorId, value)
+		if err != nil {
+			log.Printf("getAccessAccept() skipped reply attribute %d/%d, err = %v", attribute.VendorId, attribute.Type, err)
+			continue
+		}
+		response.Add(rfc2865.VendorSpecific_Type, vsa)
+	}
+	return response
 }
 
 func handleAccountingRequest(w radius.ResponseWriter, r *radius.Request) {
