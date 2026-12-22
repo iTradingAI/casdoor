@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/casdoor/casdoor/util"
@@ -75,6 +76,18 @@ func IsClientIdMetadataDocumentSupported(organization string) bool {
 		organization = cimdOrganization
 	}
 	return IsDynamicClientRegistrationEnabled(organization)
+}
+
+var dcrDefaultOrganization atomic.Value
+
+// GetDcrDefaultOrganization returns the organization that a registration without an organization goes to and that the
+// origin-root discovery documents stand for, set in the global setting (built-in by default)
+func GetDcrDefaultOrganization() string {
+	organization, _ := dcrDefaultOrganization.Load().(string)
+	if organization == "" {
+		return "built-in"
+	}
+	return organization
 }
 
 // IsDynamicClientRegistrationEnabled reports whether clients can register themselves in an organization
